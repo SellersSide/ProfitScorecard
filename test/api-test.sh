@@ -23,7 +23,7 @@ echo "--- unlock:"
 curl -s -X POST "http://localhost:3000/api/audits/$ID/unlock" -H "Content-Type: application/json" \
   -d '{"email":"test@brand.co.uk","firstName":"Sam"}' | node -e "
 const d=JSON.parse(require('fs').readFileSync(0)).audit;
-console.log('score',d.score.value,'| opp £'+d.opportunity.totalMonthly,'| coverage',d.coverage.pct+'%');
+console.log('score',d.score.value,'| profit £'+d.scorecard.monthlyProfitImpact+'/mo','| coverage',d.coverage.pct+'%');
 d.findings.forEach(f=>console.log('  -',f.severity+':',f.title,(f.value?'£'+f.value:'')));
 console.log('locked sections:',d.coverage.lockedSections.map(l=>l.id).join(', '));"
 

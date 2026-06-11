@@ -1,14 +1,15 @@
 // server.js — Express API per build spec §1.
-// Store: in-memory Map for dev; swap to Postgres via store.js when DATABASE_URL set (schema.sql provided).
+// Persistence via src/store.js: Postgres when DATABASE_URL is set, in-memory otherwise.
 
 import express from "express";
 import cors from "cors";
 import multer from "multer";
 import crypto from "crypto";
-import { readTable, ParseError, detectCurrency, inferMarketplace } from "./common.js";
+import { readTable, ParseError, inferMarketplace } from "./common.js";
 import { classify } from "./classify.js";
 import { PARSERS } from "./parsers.js";
 import { buildAudit } from "./aggregate.js";
+import { createStore } from "./store.js";
 
 const app = express();
 app.use(cors({ origin: process.env.CORS_ORIGIN?.split(",") ?? "*" }));
@@ -19,14 +20,7 @@ const upload = multer({
   limits: { fileSize: 30 * 1024 * 1024, files: 12 },
 });
 
-// ---------- store (in-memory; replace with pg) ----------
-const audits = new Map(); // id -> { audit, parsedTypes, unlocked, lead, createdAt }
-const AUDIT_TTL_MS = 90 * 24 * 3600 * 1000;
-setInterval(() => {
-  const now = Date.now();
-  for (const [id, a] of audits) if (now - a.createdAt > AUDIT_TTL_MS) audits.delete(id);
-}, 3600 * 1000).unref();
-
+const store = createStore();
 const newId = () => "aud_" + crypto.randomBytes(6).toString("base64url");
 
 // ---------- helpers ----------
@@ -88,7 +82,7 @@ function processFiles(files, typeHints = {}) {
 app.get("/health", (_req, res) => res.json({ ok: true }));
 
 /** POST /api/audits — multipart: files[] (+ optional JSON field "typeHints": {filename: type}) */
-app.post("/api/audits", upload.array("files"), (req, res) => {
+app.post("/api/audits", upload.array("files"), async (req, res) => {
   if (!req.files?.length) {
     return res.status(400).json({ error: "NO_FILES", message: "Upload at least your SP Search Term report." });
   }
@@ -100,7 +94,7 @@ app.post("/api/audits", upload.array("files"), (req, res) => {
   if (!parsed.sp_search_term) {
     return res.status(422).json({
       error: "SP_REQUIRED",
-      message: "The SP Search Term report is required to run an audit.",
+      message: "The SP Search Term report is required to run a scorecard.",
       fileResults,
     });
   }
@@ -113,43 +107,44 @@ app.post("/api/audits", upload.array("files"), (req, res) => {
     audit.createdAt = new Date().toISOString();
     // Raw files are never stored. Canonical parsed records are kept so
     // /confirm-brand can recompute the brand split; they expire with the audit.
-    audits.set(auditId, { audit, parsed, unlocked: false, lead: null, createdAt: Date.now() });
+    await store.createAudit(auditId, audit, parsed);
     res.json({ auditId, summary: summarise(audit), fileResults });
   } catch (e) {
     console.error(e);
-    res.status(500).json({ error: "AGGREGATION_FAILED", message: "Something went wrong building your audit. Our team has been notified." });
+    res.status(500).json({ error: "AGGREGATION_FAILED", message: "Something went wrong building your scorecard. Our team has been notified." });
   }
 });
 
 /** POST /api/audits/:id/unlock — { email, firstName?, brandName? } */
-app.post("/api/audits/:id/unlock", (req, res) => {
-  const entry = audits.get(req.params.id);
+app.post("/api/audits/:id/unlock", async (req, res) => {
+  const entry = await store.getAudit(req.params.id);
   if (!entry) return res.status(404).json({ error: "NOT_FOUND" });
   const { email, firstName, brandName } = req.body ?? {};
   if (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
-    return res.status(400).json({ error: "INVALID_EMAIL", message: "A valid email is required to open your audit." });
+    return res.status(400).json({ error: "INVALID_EMAIL", message: "A valid email is required to open your scorecard." });
   }
-  entry.unlocked = true;
-  entry.lead = { email: email.toLowerCase().trim(), firstName: firstName ?? null, brandName: brandName ?? null, unlockedAt: new Date().toISOString() };
+  const lead = { email: email.toLowerCase().trim(), firstName: firstName ?? null, brandName: brandName ?? null };
+  await store.unlockAudit(req.params.id, lead, entry.audit);
   // TODO: push lead to CRM / email platform webhook here
   res.json({ audit: entry.audit });
 });
 
 /** GET /api/audits/:id */
-app.get("/api/audits/:id", (req, res) => {
-  const entry = audits.get(req.params.id);
+app.get("/api/audits/:id", async (req, res) => {
+  const entry = await store.getAudit(req.params.id);
   if (!entry) return res.status(404).json({ error: "NOT_FOUND" });
   if (!entry.unlocked) return res.json({ locked: true, summary: summarise(entry.audit) });
   res.json({ audit: entry.audit });
 });
 
 /** POST /api/audits/:id/confirm-brand — { confirm: true } or { brand: "newbrand" } */
-app.post("/api/audits/:id/confirm-brand", (req, res) => {
-  const entry = audits.get(req.params.id);
+app.post("/api/audits/:id/confirm-brand", async (req, res) => {
+  const entry = await store.getAudit(req.params.id);
   if (!entry) return res.status(404).json({ error: "NOT_FOUND" });
   const { brand, confirm } = req.body ?? {};
   if (confirm === true) {
     entry.audit.meta.inferredBrand.confirmed = true;
+    await store.updateAudit(req.params.id, entry.audit);
     return res.json({ audit: entry.audit });
   }
   if (typeof brand === "string" && brand.trim().length >= 2) {
@@ -158,7 +153,7 @@ app.post("/api/audits/:id/confirm-brand", (req, res) => {
       audit.meta.marketplace = inferMarketplace(audit.meta.currency);
       audit.auditId = entry.audit.auditId;
       audit.createdAt = entry.audit.createdAt;
-      entry.audit = audit;
+      await store.updateAudit(req.params.id, audit);
       return res.json({ audit });
     } catch (e) {
       console.error(e);
@@ -170,6 +165,8 @@ app.post("/api/audits/:id/confirm-brand", (req, res) => {
 
 const PORT = process.env.PORT || 3000;
 if (process.env.NODE_ENV !== "test") {
-  app.listen(PORT, () => console.log(`audit-tool-api listening on :${PORT}`));
+  store.init().then(() => {
+    app.listen(PORT, () => console.log(`audit-tool-api listening on :${PORT}`));
+  }).catch((e) => { console.error("store init failed:", e); process.exit(1); });
 }
 export { app, processFiles };
