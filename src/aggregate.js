@@ -11,7 +11,6 @@ export const BENCHMARKS = {
   ncSpendMaxPct: 30,                              // <15% for high spenders
   ncSpendMaxPctHigh: 15,
   highSpendThreshold: 150000,                     // monthly, account currency
-  sqpImpShareLow: 4,                              // <=4% -> target = category avg, else x1.5
   organicTargetPct: 50,                           // 70% for high spenders
   organicTargetPctHigh: 70,
   repeatRateTarget: 25,
@@ -24,8 +23,6 @@ export const BENCHMARKS = {
   adMixCapturePct: 15,           // share of benchmark-mix gap capturable in ~90 days
   placementShiftPct: 10,         // share of weaker-placement spend shiftable to ToS
   portfolioRecoveryPct: 25,      // share of inefficient-ASIN spend recoverable
-  sqpGapClosurePct: 25,          // share of the click→purchase share gap realistically winnable via ads
-  sqpCapPctOfAdSales: 5,         // hard cap on SQP visibility estimate (directional data)
   savingsOverlapDiscountPct: 15, // wastedSpend & portfolio levers overlap; discount combined savings
   defaultMarginPct: 30,          // gross margin used for profit impact on sales increases
 };
@@ -337,72 +334,6 @@ export function buildOrganics(business, adTotals, monthlySpend) {
   };
 }
 
-export function buildSqp(sqpRecords, sp, brand, aov = 0, adSales = 0) {
-  const totVol = sqpRecords.reduce((s, r) => s + r.volume, 0) || 1;
-  const wAvg = (field) => r2(sqpRecords.reduce((s, r) => s + r[field] * r.volume, 0) / totVol);
-  const brandImpShare = wAvg("impBrandPct");
-  const targetMultiplier = brandImpShare <= BENCHMARKS.sqpImpShareLow ? 1.0 : 1.5;
-  const catCtr = wAvg("clickRatePct");
-  const catCr = wAvg("purchRatePct");
-  const totImp = sqpRecords.reduce((s, r) => s + r.impTotal, 0);
-  const totImpBrand = sqpRecords.reduce((s, r) => s + r.impBrand, 0);
-  const totClicks = sqpRecords.reduce((s, r) => s + r.clickTotal, 0);
-  const totClicksBrand = sqpRecords.reduce((s, r) => s + r.clickBrand, 0);
-  const totPurch = sqpRecords.reduce((s, r) => s + r.purchTotal, 0);
-  const totPurchBrand = sqpRecords.reduce((s, r) => s + r.purchBrand, 0);
-  const brandCtr = totImpBrand > 0 ? r2((totClicksBrand / totImpBrand) * 100) : null;
-  const brandCr = totClicksBrand > 0 ? r2((totPurchBrand / totClicksBrand) * 100) : null;
-
-  // join SQP non-branded queries to ad spend
-  const adByTerm = new Map();
-  for (const r of sp) {
-    const e = adByTerm.get(r.searchTerm) ?? { spend: 0, sales: 0 };
-    e.spend += r.spend; e.sales += r.sales;
-    adByTerm.set(r.searchTerm, e);
-  }
-  const topNonBranded = sqpRecords
-    .filter((r) => !isBranded(r.query, brand))
-    .sort((a, b) => b.volume - a.volume)
-    .slice(0, 10)
-    .map((r) => {
-      const ad = adByTerm.get(r.query);
-      return {
-        query: r.query, volume: r.volume, brandImpPct: r2(r.impBrandPct), brandPurchases: r.purchBrand,
-        adSpend: ad ? r2(ad.spend) : 0, adSales: ad ? r2(ad.sales) : 0, adAcos: ad ? acos(ad.spend, ad.sales) : null,
-      };
-    });
-
-  return {
-    brandImpShare,
-    brandClickShare: pct(totClicksBrand, totClicks),
-    brandPurchShare: pct(totPurchBrand, totPurch),
-    catCtr, brandCtr, catCr, brandCr,
-    targetMultiplier,
-    targetCtr: r2(catCtr * targetMultiplier),
-    targetCr: r2(catCr * targetMultiplier),
-    outcome: (() => {
-      // Where the brand's click share outruns its purchase-conversion share on big
-      // non-branded queries, visibility investment converts — estimate winning purchases
-      // up to click-share level on the top 10 queries only. Directional by nature; capped.
-      let incr = 0;
-      for (const r of sqpRecords.filter((x) => !isBranded(x.query, brand)).sort((a, b) => b.volume - a.volume).slice(0, 10)) {
-        const gapPct = Math.max(0, r.clickBrandPct - r.purchBrandPct);
-        incr += r.purchTotal * (gapPct / 100) * (BENCHMARKS.sqpGapClosurePct / 100) * aov;
-      }
-      const cap = adSales * (BENCHMARKS.sqpCapPctOfAdSales / 100);
-      return outcome("sales_increase", Math.min(incr, cap), "low",
-        `Brand closes ${BENCHMARKS.sqpGapClosurePct}% of its click-to-purchase share gap on the top 10 non-branded queries (at account AOV${incr > cap ? `; capped at ${BENCHMARKS.sqpCapPctOfAdSales}% of current ad sales` : ""}). Directional — price and competition drive the rest.`);
-    })(),
-    categoryQueries: sqpRecords.sort((a, b) => b.volume - a.volume).slice(0, 25).map((r) => ({
-      query: r.query, volume: r.volume, brandImpPct: r2(r.impBrandPct), brandClickPct: r2(r.clickBrandPct),
-      brandPurchPct: r2(r.purchBrandPct),
-      sqpScore: r2((r.purchBrandPct || 0) - (r.impBrandPct || 0)), // +ve = converts above visibility
-      branded: isBranded(r.query, brand),
-    })),
-    topNonBranded,
-  };
-}
-
 export function buildPortfolio(advertised) {
   const byAsin = new Map();
   for (const r of advertised) {
@@ -501,11 +432,28 @@ export function buildFindings(sections, currency) {
       title: `Organic share at ${o.organicSharePct}% — below the ${o.benchmark.organicTargetPct}% target`,
       detail: `TACoS is ${o.tacos}%. The account is over-reliant on paid traffic.`, value: 0 });
   }
-  const sq = sections.sqp;
-  if (sq && sq.brandImpShare < BENCHMARKS.sqpImpShareLow && sq.brandPurchShare > sq.brandImpShare * 1.5) {
-    f.push({ id: "sqp", section: "sqp", severity: "warning",
-      title: `Brand converts ${r2(sq.brandPurchShare / Math.max(sq.brandImpShare, 0.01))}x above its visibility`,
-      detail: `Purchase share ${sq.brandPurchShare}% vs impression share ${sq.brandImpShare}% — the listing converts, it just isn't seen. Visibility spend is justified.`, value: 0 });
+  // Placement + portfolio findings. These did not exist in v1 (the findings list
+  // leaned on budget/organics/SQP). With those sections unavailable from a bulk
+  // file, these two keep the findings list substantive — and bulk supplies richer
+  // placement and product data than the old report set did.
+  const pl = sections.placement;
+  if (pl) {
+    const tos = pl.byPlacement.top_of_search;
+    const pp = pl.byPlacement.product_pages;
+    if (tos.acos != null && pp.acos != null && pp.acos > tos.acos * 1.3) {
+      f.push({ id: "placement", section: "placement", severity: pp.acos > tos.acos * 2 ? "danger" : "warning",
+        title: `Product pages run ${pp.acos}% ACoS vs ${tos.acos}% at top of search`,
+        detail: `${c}${pp.spend.toLocaleString()} is going to the weakest placement. Placement bid adjustments move that spend to where it converts.`,
+        value: pl.outcome.monthly, valueType: "saving" });
+    }
+  }
+  const pf = sections.portfolio;
+  if (pf && pf.inefficientSpendPct > 30) {
+    const worst = pf.products.filter((p) => p.acos == null || p.acos > 35).length;
+    f.push({ id: "portfolio", section: "portfolio", severity: pf.inefficientSpendPct > 60 ? "danger" : "warning",
+      title: `${pf.inefficientSpendPct}% of product spend is on ASINs above 35% ACoS`,
+      detail: `${worst} of ${pf.productsTotal} advertised products are unprofitable or not converting at all.`,
+      value: pf.outcome.monthly, valueType: "saving" });
   }
   const rp = sections.repeatPurchase;
   if (rp && rp.repeatRatePct > 0 && rp.repeatRatePct < BENCHMARKS.repeatRateTarget) {
@@ -520,44 +468,31 @@ export function buildFindings(sections, currency) {
 
 // ---------- top-level orchestration ----------
 
-const SECTION_REPORT_MAP = {
-  wastedSpend: ["sp_search_term"],
-  portfolio: ["advertised_product"],
-  convertingTerms: ["sp_search_term"],
-  harvest: ["sp_search_term"],
-  matchType: ["sp_search_term"],
-  adMix: ["sp_search_term", "sb_search_term", "sd_targeting"],
-  budget: ["budget"],
-  placement: ["placement"],
-  organics: ["business_report"],
-  sqp: ["sqp"],
-  repeatPurchase: ["repeat_purchase"],
+// Sections that can be absent from a BULK-ONLY audit, and why. A bulk file always
+// carries SP search terms + targeting, so the core sections are never locked; these
+// three depend on the account actually having that activity in the export.
+const SECTION_UNAVAILABLE = {
+  adMix: "No Sponsored Brands or Sponsored Display activity in your bulk file — ad type mix needs at least one of them.",
+  placement: "No placement rows (bidding adjustments) in your bulk file.",
+  portfolio: "No product ad rows in your bulk file.",
 };
 
-const SECTION_TEASERS = {
-  portfolio: "Upload your Advertised Product report to see which products to scale, maintain, or cut.",
-  adMix: "Upload your SB and SD reports to see your ad type mix vs the 65/27.5/7.5 benchmark.",
-  budget: "Upload your Budget report to see missed sales from out-of-budget campaigns.",
-  placement: "Upload your Placement report to see top-of-search vs product page efficiency.",
-  organics: "Upload your Business Report to see TACoS and your organic vs paid split.",
-  sqp: "Upload your Search Query Performance report to see your brand's share of category demand.",
-  repeatPurchase: "Upload your Repeat Purchase report to benchmark customer retention.",
-};
+// Sections a bulk file can never populate (they need separate Amazon reports).
+// Excluded from SECTION_WEIGHTS so coverage and score stay honest.
+export const NOT_AVAILABLE_FROM_BULK = ["budget", "organics", "repeatPurchase"];
 
 export function buildAudit(parsed, opts = {}) {
   // parsed: { sp_search_term: {records, currency}, budget: {records}, ... }
   const sp = parsed.sp_search_term?.records;
   if (!sp?.length) throw new Error("SP Search Term report is required");
 
-  // Brand priority: user override > SQP metadata line > inference from campaigns/terms
+  // Brand priority: user override > inference from campaign names + converting terms
   const brand = opts.brandOverride
     ? { value: String(opts.brandOverride).toLowerCase().trim(), confidence: 1, confirmed: true }
-    : parsed.sqp?.brandHint
-      ? { value: parsed.sqp.brandHint, confidence: 0.92, confirmed: false, source: "sqp_metadata" }
-      : inferBrand(sp);
+    : inferBrand(sp);
   const b = brand.value;
 
-  const currency = parsed.sp_search_term.currency ?? parsed.business_report?.currency ?? "£";
+  const currency = opts.currency ?? parsed.sp_search_term.currency ?? "£";
   const spTotals = sumBy(sp);
   const monthlySpend = spTotals.spend; // proxy; refine with date range when parsing dates
 
@@ -567,8 +502,8 @@ export function buildAudit(parsed, opts = {}) {
   sections.harvest = buildHarvest(sections.convertingTerms, parsed.sp_targeting?.records ?? null);
   sections.matchType = buildMatchType(sp, b);
 
-  const sbTotals = parsed.sb_search_term ? sumBy(parsed.sb_search_term.records) : null;
-  const sdTotals = parsed.sd_targeting ? sumBy(parsed.sd_targeting.records) : null;
+  const sbTotals = parsed.sb ? sumBy(parsed.sb.records) : null;
+  const sdTotals = parsed.sd ? sumBy(parsed.sd.records) : null;
   sections.adMix = (sbTotals || sdTotals) ? buildAdMix(spTotals, sbTotals, sdTotals) : null;
 
   sections.budget = parsed.budget ? buildBudget(parsed.budget.records) : null;
@@ -580,8 +515,6 @@ export function buildAudit(parsed, opts = {}) {
     sales: r2(spTotals.sales + (sbTotals?.sales ?? 0) + (sdTotals?.sales ?? 0)),
   };
   sections.organics = parsed.business_report ? buildOrganics(parsed.business_report.records, allAdTotals, monthlySpend) : null;
-  const aov = spTotals.orders > 0 ? spTotals.sales / spTotals.orders : 0;
-  sections.sqp = parsed.sqp ? buildSqp(parsed.sqp.records, sp, b, aov, allAdTotals.sales) : null;
   sections.repeatPurchase = parsed.repeat_purchase ? buildRepeatPurchase(parsed.repeat_purchase.records) : null;
 
   const findings = buildFindings(sections, currency);
@@ -591,13 +524,9 @@ export function buildAudit(parsed, opts = {}) {
   const totalWeight = Object.values(SECTION_WEIGHTS).reduce((a, x) => a + x, 0);
 
   const uploaded = Object.keys(parsed);
-  const lockedSections = Object.entries(SECTION_REPORT_MAP)
+  const lockedSections = Object.entries(SECTION_UNAVAILABLE)
     .filter(([sec]) => sections[sec] == null)
-    .map(([sec, reports]) => ({
-      id: sec,
-      requiresReports: reports.filter((r) => !uploaded.includes(r)),
-      teaser: SECTION_TEASERS[sec] ?? "",
-    }));
+    .map(([sec, reason]) => ({ id: sec, reason }));
 
   // ---------- profit scorecard ----------
   const SCORECARD_LABELS = {
@@ -608,7 +537,6 @@ export function buildAudit(parsed, opts = {}) {
     budget: "Fix out-of-budget campaigns",
     placement: "Shift spend to top-of-search",
     portfolio: "Optimise high-ACoS products",
-    sqp: "Win visibility on top category queries",
   };
   const lines = [];
   for (const [k, sec] of Object.entries(sections)) {
@@ -654,7 +582,14 @@ export function buildAudit(parsed, opts = {}) {
     meta: {
       currency,
       marketplace: opts.marketplace ?? null,
-      reportsUploaded: uploaded,
+      source: "bulk",
+      datasets: uploaded,
+      // SQP's metadata line used to corroborate the brand. Without it, inference
+      // can confidently return a CATEGORY word (e.g. "vinyl" on a vinyl-rug
+      // account), which would mis-split branded vs non-branded everywhere.
+      // Always surface the confirm-brand step unless the brand was supplied.
+      needsBrandConfirmation: !brand.confirmed,
+      notAvailableFromBulk: NOT_AVAILABLE_FROM_BULK,
       inferredBrand: brand,
       spTotals,
       monthlySpendBand: monthlySpend > 150000 ? "150k+" : monthlySpend > 25000 ? "25k-150k" : monthlySpend > 5000 ? "5k-25k" : "0-5k",

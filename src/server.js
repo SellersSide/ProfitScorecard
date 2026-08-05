@@ -1,13 +1,12 @@
-// server.js — Express API per build spec §1.
+// server.js — Express API. BULK-ONLY: one Amazon bulk file per audit.
 // Persistence via src/store.js: Postgres when DATABASE_URL is set, in-memory otherwise.
 
 import express from "express";
 import cors from "cors";
 import multer from "multer";
 import crypto from "crypto";
-import { readTable, ParseError, inferMarketplace } from "./common.js";
-import { classify } from "./classify.js";
-import { PARSERS } from "./parsers.js";
+import { ParseError, inferMarketplace } from "./common.js";
+import { parseBulkWorkbook } from "./bulkParser.js";
 import { buildAudit } from "./aggregate.js";
 import { createStore } from "./store.js";
 
@@ -15,9 +14,10 @@ const app = express();
 app.use(cors({ origin: process.env.CORS_ORIGIN?.split(",") ?? "*" }));
 app.use(express.json());
 
+// One file. Bulk files are larger than single reports, so the cap is raised.
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 30 * 1024 * 1024, files: 12 },
+  limits: { fileSize: 50 * 1024 * 1024, files: 1 },
 });
 
 const store = createStore();
@@ -37,78 +37,73 @@ function summarise(audit) {
   };
 }
 
-/** Classify + parse all uploaded files. Returns { parsed, fileResults } */
-function processFiles(files, typeHints = {}) {
-  const parsed = {};
-  const fileResults = [];
-  for (const f of files) {
-    const name = f.originalname;
-    let result = { filename: name, type: null, status: "ok", rows: 0, message: null };
-    try {
-      const table = readTable(f.buffer, name);
-      const hint = typeHints[name];
-      const cls = hint ? { type: hint, confidence: 1 } : classify(table.headers, name);
-      if (!cls.type || cls.confidence < 0.5) {
-        result.status = "needs_assignment";
-        result.message = `We couldn't identify "${name}". Which report is this?`;
-        fileResults.push(result);
-        continue;
-      }
-      if (parsed[cls.type]) {
-        result.status = "duplicate";
-        result.type = cls.type;
-        result.message = `You've already uploaded a ${cls.type} report — "${name}" was skipped.`;
-        fileResults.push(result);
-        continue;
-      }
-      const parser = PARSERS[cls.type];
-      const out = parser(table, name);
-      parsed[cls.type] = out;
-      result.type = cls.type;
-      result.rows = out.records.length;
-      result.confidence = cls.confidence;
-    } catch (e) {
-      result.status = "error";
-      result.message = e instanceof ParseError ? e.userMessage : `Unexpected problem reading "${name}".`;
-      result.code = e.code ?? "UNKNOWN";
-    }
-    fileResults.push(result);
+/** Parse one bulk file into canonical records. Returns { parsed, fileResult } */
+export function processBulkFile(file) {
+  const filename = file.originalname ?? "bulk.xlsx";
+  try {
+    const parsed = parseBulkWorkbook(file.buffer);
+    return {
+      parsed,
+      fileResult: {
+        filename,
+        status: "ok",
+        source: "bulk",
+        rows: {
+          searchTerms: parsed.sp_search_term.records.length,
+          targets: parsed.sp_targeting.records.length,
+          products: parsed.advertised_product?.records.length ?? 0,
+          placements: parsed.placement?.records.length ?? 0,
+          existingNegatives: parsed.negatives?.records.length ?? 0,
+        },
+      },
+    };
+  } catch (e) {
+    return {
+      parsed: null,
+      fileResult: {
+        filename,
+        status: "error",
+        code: e.code ?? "UNKNOWN",
+        message: e instanceof ParseError ? e.userMessage : `Unexpected problem reading "${filename}".`,
+      },
+    };
   }
-  return { parsed, fileResults };
 }
 
 // ---------- routes ----------
 
-app.get("/health", (_req, res) => res.json({ ok: true }));
+app.get("/health", (_req, res) => res.json({ ok: true, ingestion: "bulk-only" }));
 
-/** POST /api/audits — multipart: files[] (+ optional JSON field "typeHints": {filename: type}) */
-app.post("/api/audits", upload.array("files"), async (req, res) => {
-  if (!req.files?.length) {
-    return res.status(400).json({ error: "NO_FILES", message: "Upload at least your SP Search Term report." });
-  }
-  let typeHints = {};
-  try { if (req.body.typeHints) typeHints = JSON.parse(req.body.typeHints); } catch { /* ignore */ }
-
-  const { parsed, fileResults } = processFiles(req.files, typeHints);
-
-  if (!parsed.sp_search_term) {
-    return res.status(422).json({
-      error: "SP_REQUIRED",
-      message: "The SP Search Term report is required to run a scorecard.",
-      fileResults,
+/** POST /api/audits — multipart, single field "file" (a bulk .xlsx).
+ *  Optional body: brand, currency, marketplace, marginPct */
+app.post("/api/audits", upload.single("file"), async (req, res) => {
+  const file = req.file;
+  if (!file) {
+    return res.status(400).json({
+      error: "NO_FILE",
+      message: "Upload your Amazon bulk file (Sponsored ads → Bulk operations → create a bulk file for the last 30 or 60 days).",
     });
   }
 
+  const { parsed, fileResult } = processBulkFile(file);
+  if (!parsed) {
+    return res.status(422).json({ error: fileResult.code, message: fileResult.message, fileResult });
+  }
+
   try {
-    const audit = buildAudit(parsed);
-    audit.meta.marketplace = inferMarketplace(audit.meta.currency);
+    const audit = buildAudit(parsed, {
+      brandOverride: req.body?.brand || undefined,
+      currency: req.body?.currency || undefined,
+      marginPct: req.body?.marginPct ? Number(req.body.marginPct) : undefined,
+    });
+    audit.meta.marketplace = req.body?.marketplace || inferMarketplace(audit.meta.currency);
     const auditId = newId();
     audit.auditId = auditId;
     audit.createdAt = new Date().toISOString();
-    // Raw files are never stored. Canonical parsed records are kept so
+    // The raw bulk file is never stored. Canonical parsed records are kept so
     // /confirm-brand can recompute the brand split; they expire with the audit.
     await store.createAudit(auditId, audit, parsed);
-    res.json({ auditId, summary: summarise(audit), fileResults });
+    res.json({ auditId, summary: summarise(audit), fileResult });
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: "AGGREGATION_FAILED", message: "Something went wrong building your scorecard. Our team has been notified." });
@@ -149,8 +144,11 @@ app.post("/api/audits/:id/confirm-brand", async (req, res) => {
   }
   if (typeof brand === "string" && brand.trim().length >= 2) {
     try {
-      const audit = buildAudit(entry.parsed, { brandOverride: brand });
-      audit.meta.marketplace = inferMarketplace(audit.meta.currency);
+      const audit = buildAudit(entry.parsed, {
+        brandOverride: brand,
+        currency: entry.audit.meta.currency,
+      });
+      audit.meta.marketplace = entry.audit.meta.marketplace ?? inferMarketplace(audit.meta.currency);
       audit.auditId = entry.audit.auditId;
       audit.createdAt = entry.audit.createdAt;
       await store.updateAudit(req.params.id, audit);
@@ -166,7 +164,7 @@ app.post("/api/audits/:id/confirm-brand", async (req, res) => {
 const PORT = process.env.PORT || 3000;
 if (process.env.NODE_ENV !== "test") {
   store.init().then(() => {
-    app.listen(PORT, () => console.log(`audit-tool-api listening on :${PORT}`));
+    app.listen(PORT, () => console.log(`audit-tool-api (bulk-only) listening on :${PORT}`));
   }).catch((e) => { console.error("store init failed:", e); process.exit(1); });
 }
-export { app, processFiles };
+export { app };

@@ -4,17 +4,17 @@
 
 import { r0 } from "./common.js";
 
+// Bulk-only weights. budget / organics / sqp / repeatPurchase were removed:
+// a bulk file cannot provide avg-time-in-budget, Business Report, Search Query
+// Performance or Repeat Purchase data, so scoring them would be dishonest.
+// Relative weights of the surviving sections are unchanged from v1.
 export const SECTION_WEIGHTS = {
   wastedSpend: 25,
   matchType: 15,
   harvest: 10,
   adMix: 10,
-  budget: 10,
-  organics: 10,
-  sqp: 10,
   portfolio: 5,
   placement: 5,
-  repeatPurchase: 5,
 };
 
 const clamp = (n, lo = 0, hi = 100) => Math.max(lo, Math.min(hi, n));
@@ -50,22 +50,6 @@ const SCORERS = {
     // total absolute distance 0 -> 100; 60+ points of drift -> 0
     return clamp(100 - (dist / 60) * 100);
   },
-  budget(s) {
-    if (!s.totalCampaigns) return null;
-    // 0% limited -> 100; 20% (benchmark) -> 60; 50%+ -> 0
-    if (s.limitedPct <= 20) return clamp(100 - (s.limitedPct / 20) * 40);
-    return clamp(60 - ((s.limitedPct - 20) / 30) * 60);
-  },
-  organics(s) {
-    const target = s.benchmark.organicTargetPct;
-    return clamp((s.organicSharePct / target) * 100);
-  },
-  sqp(s) {
-    // purchase share >= impression share means converting above visibility (good).
-    if (s.brandImpShare <= 0) return 30; // invisible brand
-    const ratio = s.brandPurchShare / s.brandImpShare;
-    return clamp(40 + ratio * 30); // ratio 1 -> 70, ratio 2 -> 100
-  },
   placement(s) {
     const tos = s.byPlacement.top_of_search;
     const ros = s.byPlacement.rest_of_search;
@@ -77,10 +61,6 @@ const SCORERS = {
   portfolio(s) {
     // share of spend in efficient (ACoS <= 35%) products
     return clamp(100 - s.inefficientSpendPct);
-  },
-  repeatPurchase(s) {
-    if (!s.repeatRatePct) return null;
-    return clamp((s.repeatRatePct / s.benchmark) * 100);
   },
 };
 
